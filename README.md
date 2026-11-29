@@ -31,7 +31,7 @@ Simulasi keamanan siber IoT pada infrastruktur replika dan data dummy. Pengujian
 | Purple Team | [`docs/purple-team-log.md`](docs/purple-team-log.md) | Template |
 | Incident report | [`docs/final/incident_report_draft.md`](docs/final/incident_report_draft.md) | Draft; export PDF manual |
 | Final presentation | [`docs/presentation-final/slides_outline.md`](docs/presentation-final/slides_outline.md) | Outline; export PDF manual |
-| Video demo | `[Link Video Demo YouTube/Google Drive Unlisted]` | Belum diisi |
+| Video demo | https://drive.google.com/drive/folders/15i0u5yuRugmYCpev5E3jPjTf1hkLjM5X | Belum diisi |
 
 ## Checklist Pengumpulan
 
