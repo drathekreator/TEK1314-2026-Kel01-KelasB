@@ -28,9 +28,9 @@ Simulasi keamanan siber IoT pada infrastruktur replika dan data dummy. Pengujian
 | Design | [`docs/design/`](docs/design/) | Tersedia |
 | Blue Team | [`docs/blueteam/`](docs/blueteam/) | Tersedia |
 | Red Team | [`docs/redteam/`](docs/redteam/) | Tersedia |
-| Purple Team | [`docs/purple-team-log.md`](docs/purple-team-log.md) | Template |
-| Incident report | [`docs/final/incident_report_draft.md`](docs/final/incident_report.pdf) | Draft; export PDF manual |
-| Final presentation | [`docs/presentation-final/slides_outline.md`](docs/presentation-final/Slides.pdf) | Tersedia |
+| Purple Team | [`docs/purple-team-log.md`](docs/purple-team-log.md) | Tersedia |
+| Incident report | [`docs/final/incident_report.pdf`](docs/final/incident_report.pdf) | Tersedia |
+| Final presentation | [`docs/presentation-final/Slides.pdf`](docs/presentation-final/Slides.pdf) | Tersedia |
 | Video demo | https://drive.google.com/drive/folders/15i0u5yuRugmYCpev5E3jPjTf1hkLjM5X | Tersedia |
 
 ## Checklist Pengumpulan
@@ -40,10 +40,10 @@ Simulasi keamanan siber IoT pada infrastruktur replika dan data dummy. Pengujian
 - [x] Template Purple Team Loop tahap 1–5
 - [x] Draft incident report NIST SP 800-61r2
 - [x] Outline 10–12 slide
-- [ ] Isi bukti runtime dan hasil retest
-- [ ] Ekspor `incident_report.pdf`
-- [ ] Ekspor `slides.pdf`
-- [ ] Isi tautan video demo unlisted
+- [x] Isi bukti runtime dan hasil retest
+- [x] Ekspor `incident_report.pdf`
+- [x] Ekspor `slides.pdf`
+- [x] Isi tautan video demo unlisted
 - [ ] Review akses repository untuk dosen
 
 ## Prinsip Operasional
