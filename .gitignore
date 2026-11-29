@@ -21,9 +21,9 @@ artifacts/
 .env.*
 
 # Generated media; link large deliverables instead
-*.mp4
-*.mov
-*.mkv
+.mp4
+.mov
+.mkv
 
 # OS/editor files
 .DS_Store
