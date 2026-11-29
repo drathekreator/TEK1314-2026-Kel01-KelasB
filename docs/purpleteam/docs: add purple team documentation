@@ -1,1 +1,277 @@
+# Dokumentasi Teknis Purple Team Loop — Replika Sistem IoT DreamSheep
 
+**Mata Kuliah:** TEK1314 - Keamanan Siber (D4 Teknologi Rekayasa Komputer, Sekolah Vokasi IPB)  
+**Kelompok / Kelas:** Kelompok 01 — Kelas B  
+**Dosen Pengampu:** Dr. Shelvie Nidya Neyman, S.Kom., M.Si.  
+**Periode Pengujian & Mitigasi:** 28–29 November 2026 (UTC)  
+**Ruang Lingkup:** Simulasi laboratorium terisolasi pada Oracle VirtualBox menggunakan data telemetri sintetis (bukan sistem produksi atau perangkat IoT milik mitra).
+
+| No | Nama | NIM | Peran |
+| :--- | :--- | :--- | :--- |
+| 1 | Satria Febrian | J0404241011 | Project Lead |
+| 2 | Indra Fata Azzaky | J0404241017 | Red Team |
+| 3 | Aldy Alfaridzi Damas | J0404231150 | Blue Team |
+| 4 | Athaya Rifqi Adriansyah | J0404241012 | Blue Team |
+
+---
+
+## 1. Arsitektur & Inventaris Infrastruktur Lab
+
+| Node | OS / Platform | IP Internal (`sim-cyber-net`) | IP Management (`Host-Only`) | Layanan / Peran |
+| :--- | :--- | :--- | :--- | :--- |
+| `target-server` | Ubuntu Server 22.04 LTS | `192.168.1.5` (`dreamsheep.local`) | `192.168.56.10` | Target stack Docker (`iot-nginx`, `iot-telemetry-api`, `iot-mosquitto`, `iot-postgres`) |
+| `cyber-workstation` (`labvm`) | Cybersecurity LabVM (`analyst@secOps`) | `192.168.1.100` | `192.168.56.105` | Workstation validasi serangan & retest Red Team |
+| `iot-node` | Alpine Linux v3.24 | `192.168.1.201` | — | Publisher telemetri MQTT resmi (`Alpine-IoT-Node-01`) |
+| `sec-onion` | Security Onion 16.04 (Sguil 0.9.0 / Kibana) | `eth0` Promiscuous (tanpa IP) | — | Sensor pasif / SPAN (NIDS Snort/Suricata & NSM) |
+
+> **Kebijakan Kebersihan Secret:** Seluruh kredensial operasional lab (`.env`, `mosquitto/config/passwd`, dan nilai asli `API_TOKEN`) dikecualikan dari repositori Git (`.gitignore`) dan diganti dengan placeholder pada dokumentasi ini.
+
+---
+
+## 2. Audit Baseline Keamanan Awal (`target-server`)
+
+Sebelum validasi Red Team dijalankan, dilakukan audit baseline konfigurasi host dan kontainer di `target-server` (`192.168.1.5`).
+
+### 2.1 Hardening SSH, Fail2Ban, & Auditd
+* **Perintah:**
+  ```bash
+  sudo sshd -T | grep -E '^(port|permitrootlogin|maxauthtries|allowtcpforwarding|x11forwarding)'
+  sudo fail2ban-client status sshd
+  sudo systemctl status auditd --no-pager | head -n 8
+  ```
+* **Hasil Aktual:**
+  * **OpenSSH:** `port 22`, `maxauthtries 3`, `permitrootlogin no`, `x11forwarding no`, `allowtcpforwarding no`.
+  * **Fail2Ban:** Jail `sshd` aktif memantau `/var/log/auth.log` (`Currently failed: 0`, `Total banned: 0`).
+  * **Auditd:** `active (running)` sejak `Sat 2026-11-28 00:05:07 WIB` (Main PID `580`).
+
+### 2.2 Baseline Firewall UFW, Socket Host, Isolasi Database, & TLS
+* **Perintah:**
+  ```bash
+  sudo ufw status numbered
+  sudo ss -lntup
+  docker ps --format "table {{.Names}}\t{{.Ports}}\t{{.Status}}"
+  sudo ss -lntup | grep 5432 || echo "OK: Port 5432 tidak terekspos ke host"
+  docker inspect --format '{{.Name}} PortBindings={{json .HostConfig.PortBindings}}' iot-postgres
+  grep -E 'listen|ssl_protocols|ssl_ciphers|ssl_certificate' /opt/iot-target-stack/nginx/default.conf
+  ```
+* **Hasil Aktual Baseline:**
+  * **UFW (Pra-Mitigasi):** Aktif dengan 4 aturan — `[1] 22/tcp` khusus `192.168.56.0/24` (*SSH Management Only*), `[2] 80/tcp` dari `192.168.1.0/24`, `[3] 1883/tcp` dari `192.168.1.0/24` (**terlalu luas**), dan `[4] 443/tcp` dari `192.168.1.0/24`.
+  * **Socket & Kontainer:** Hanya `22/tcp` (`sshd`) dan port terpublikasi Docker (`80/tcp`, `443/tcp`, `1883/tcp`) yang *listen* di host. Kontainer `iot-postgres` terisolasi di jaringan internal Docker (`PortBindings={}`, port `5432/tcp` tidak terekspos ke host), dan `iot-telemetry-api` hanya mendengarkan internal `3000/tcp`.
+  * **TLS Baseline Nginx:** `ssl_protocols TLSv1.2 TLSv1.3;` dan `ssl_ciphers HIGH:!aNULL:!MD5;` sudah aktif sejak awal, namun belum ada `server_tokens off;` maupun blok penolak `Host` header.
+
+---
+
+## 3. Tahap 1 — Validasi Serangan Awal oleh Red Team
+
+Seluruh pengujian Tahap 1 dijalankan dari `cyber-workstation` (`192.168.1.100`) menuju `target-server` (`192.168.1.5` / `https://dreamsheep.local`).
+
+### 3.1 Skenario `RT-01` & `RT-02`: Eksposur Port `1883` & Injeksi MQTT Anonim
+* **Waktu Bukti (UTC):** `2026-11-29T13:08:58Z` – `2026-11-29T13:09:54.076Z` (lanjutan validasi `2026-11-28T13:46:43Z`–`13:54:49Z`)
+* **Perintah:**
+  ```bash
+  date -u +%FT%TZ
+  nmap -Pn -n -sV --version-light -p 22,80,443,1883,5432 192.168.1.5
+
+  printf '%s\n' '{"source":"red-team-validation","marker":"RT-MQTT-001","temperature":21.5,"humidity":50,"thi":60,"ammonia":0}' \
+    | timeout 5 mosquitto_pub -h 192.168.1.5 -p 1883 -t 'dreamsheep/telemetry' -l -q 0
+
+  curl --noproxy '*' -ksS --max-time 5 "https://dreamsheep.local/api/readings" | grep -F 'RT-MQTT-001'
+  ```
+* **Hasil Aktual (`confirmed`):**
+  * Nmap mengonfirmasi `22/tcp filtered ssh` dan `5432/tcp filtered postgresql`, namun `80/tcp` (`nginx 1.31.9`), `443/tcp` (`nginx 1.31.9`), dan **`1883/tcp open mqtt`** dapat dijangkau dari `192.168.1.100`.
+  * Publikasi MQTT tanpa username/password dengan marker benign `RT-MQTT-001` diterima tanpa penolakan dan langsung masuk ke penyimpanan memori API (`receivedAt: "2026-11-29T13:09:54.076Z"`), membuktikan celah *anonymous telemetry poisoning*.
+
+### 3.2 Skenario `RT-03` & `RT-04`: Akses `/api/readings` Tanpa Autentikasi & Arbitrary JSON
+* **Waktu Bukti (UTC):** `2026-11-29 13:11:02` – `13:11:19 GMT`
+* **Perintah:**
+  ```bash
+  curl --noproxy '*' -ksS --max-time 5 -i "https://dreamsheep.local/api/readings"
+  curl --noproxy '*' -ksS --max-time 5 -I "https://dreamsheep.local/api/telemetry"
+  ```
+* **Hasil Aktual (`confirmed`):**
+  * `GET /api/readings` tanpa kredensial mengembalikan `HTTP/1.1 200 OK` (`Content-Length: 601`) berisi deretan payload `RT-MQTT-001` lengkap dengan field non-standar `source` dan `marker`.
+  * Header respons membocorkan `Server: nginx/1.31.9` dan `X-Powered-By: Express`.
+  * `HEAD /api/telemetry` mengembalikan `HTTP/1.1 404 Not Found` (mengonfirmasi *implementation drift* dari blueprint awal ke endpoint aktual `/api/readings`).
+
+### 3.3 Skenario `RT-09` & `RT-10`: Sertifikat TLS Tanpa SAN & Nginx Menerima `Host` Invalid
+* **Waktu Bukti (UTC):** `2026-11-29 13:38:52 GMT`
+* **Perintah:**
+  ```bash
+  openssl s_client -connect 192.168.1.5:443 -servername dreamsheep.local -tls1_2 </dev/null 2>/dev/null \
+    | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+
+  for proto in -tls1 -tls1_1 -tls1_2 -tls1_3; do
+    echo "=== $proto ==="
+    timeout 5 openssl s_client "$proto" -connect 192.168.1.5:443 -servername dreamsheep.local </dev/null 2>&1 \
+      | grep -E 'Protocol|Cipher' | head -n 2
+  done
+
+  curl --noproxy '*' -ksS --max-time 5 -H "Host: invalid.invalid" -D - https://192.168.1.5/health -o /dev/null
+  ```
+* **Hasil Aktual (`confirmed`):**
+  * **Protokol TLS (Aman):** `-tls1` dan `-tls1_1` ditolak (`Cipher is (NONE)`), sedangkan `-tls1_2` (`ECDHE-RSA-AES256-GCM-SHA384`) dan `-tls1_3` (`TLS_AES_256_GCM_SHA384`) diterima.
+  * **Sertifikat (Temuan):** Berlaku `Nov 27 21:53:58 2026 GMT` – `Nov 27 21:53:58 2027 GMT` (`CN = dreamsheep.local`), namun **`No extensions in certificate`** (tidak memiliki ekstensi `subjectAltName`/SAN).
+  * **Host Header & Banner (Temuan):** Permintaan dengan `Host: invalid.invalid` tetap dibalas `HTTP/1.1 200 OK`, menampilkan `Server: nginx/1.31.9`, dan terjadi duplikasi header `Content-Type` (`application/octet-stream` sekaligus `application/json`).
+
+---
+
+## 4. Tahap 2 & 3 — Deteksi Security Onion, Korelasi Log, & Root Cause Analysis
+
+### 4.1 Pemeriksaan Deteksi NIDS (Sguil 0.9.0) & Log Server
+* **Query Sguil 0.9.0 (`sec-onion`):**
+  ```sql
+  WHERE event.src_ip = INET_ATON('192.168.1.100') AND event.dst_ip = INET_ATON('192.168.1.5')
+  ```
+* **Perintah Korelasi Log (`target-server`):**
+  ```bash
+  docker logs --tail 20 iot-nginx
+  sudo tail -n 10 /opt/iot-target-stack/mosquitto/log/mosquitto.log
+  ```
+* **Hasil Korelasi Aktual:**
+  * **Sguil 0.9.0:** Mendeteksi aktivitas pemindaian Nmap melalui alert `ET SCAN Suspicious inbound to PostgreSQL port 5432` (Alert ID `3.560` pada 28 Nov serta `3.566`–`3.576` pada `2026-11-29 13:03:45`–`15:20:53 UTC`), alert `ET SCAN` port `22` (`3.561`–`3.563`), dan `ET POLICY curl User-Agent Outbound` pada HTTP port `80` (`3.564`–`3.565`).
+  * **Access Log `iot-nginx`:** Mencatat seluruh permintaan dari `192.168.1.100`, termasuk `GET /api/readings 200` (`14:47:30 UTC`), `GET /health 200` (`14:48:05 UTC`), serta jejak Nmap Scripting Engine (`15:23:12 UTC`: `/nmaplowercheck...`, `POST /sdk`, `GET /HNAP1`, `GET /evox/about`).
+  * **Log Broker `mosquitto.log`:** Berhasil mencatat koneksi anonim dari `192.168.1.100` ke port `1883`, yaitu klien `auto-7E17E870-0D70-0081-93F6-3C1E42170D05` (dari port sumber `56042`) dan probe versi Nmap (`nmap` pada port `39170` serta `nmapckdexjtjijgghko` pada port `34572`).
+  * **Detection Gap yang Diidentifikasi:** Publikasi MQTT anonim pada `1883/tcp` **tidak memicu alert NIDS di Sguil** karena tidak ada *signature* khusus penyalahgunaan topik MQTT, sementara isi payload HTTPS (`443/tcp`) terenkripsi di sensor pasif sehingga investigasi harus mengandalkan korelasi *access log* Nginx dan log broker Mosquitto.
+
+### 4.2 Root Cause Analysis (RCA)
+
+| Temuan | Akar Masalah (Root Cause) |
+| :--- | :--- |
+| **`RT-01` & `RT-02` (MQTT)** | `mosquitto.conf` mengaktifkan `allow_anonymous true` tanpa `password_file` & `acl_file`; aturan UFW port `1883/tcp` membuka akses ke seluruh `192.168.1.0/24` alih-alih khusus `192.168.1.201`. |
+| **`RT-03` & `RT-04` (API)** | `app/index.js` (Express 5 ESM) tidak memiliki middleware autentikasi pada `GET /api/readings`, tidak menonaktifkan `x-powered-by`, dan langsung memasukkan objek JSON MQTT tanpa validasi *allowlist* field. |
+| **`RT-09` & `RT-10` (Nginx/TLS)** | Sertifikat dibuat tanpa `-addext "subjectAltName=DNS:dreamsheep.local"`; `nginx/default.conf` belum mengatur `server_tokens off;` dan tidak memiliki blok `default_server` berstatus `return 444;`. |
+
+---
+
+## 5. Tahap 4 — Mitigasi Blue Team (Containment, Eradication, & Recovery)
+
+Seluruh mitigasi diterapkan pada `target-server` (`192.168.1.5`) dan `iot-node` (`192.168.1.201`) sesuai prinsip **NIST SP 800-61r2**.
+
+### 5.1 Pra-Mitigasi & Containment (UFW)
+1. **Backup konfigurasi, proteksi `.gitignore`, dan pemeriksaan tipe modul Node.js:**
+   ```bash
+   cd /opt/iot-target-stack
+   cp app/index.js app/index.js.bak
+   cp nginx/default.conf nginx/default.conf.bak
+   cp mosquitto/config/mosquitto.conf mosquitto/config/mosquitto.conf.bak
+   cp docker-compose.yml docker-compose.yml.bak
+
+   grep -qxF '.env' .gitignore || echo '.env' >> .gitignore
+   grep -qxF 'mosquitto/config/passwd' .gitignore || echo 'mosquitto/config/passwd' >> .gitignore
+   grep -E '"type"|express|mqtt' app/package.json
+   ```
+   *(Terkonfirmasi `app/package.json` menggunakan `"type": "module"` dengan `express ^5.3.0`, `mqtt ^5.14.1`, `pg ^8.16.3`, dan frontend Vite/React — sehingga patch `app/index.js` menggunakan sintaks ES Module.)*
+
+2. **Containment UFW — Mempersempit akses port `1883/tcp` khusus `iot-node` (`192.168.1.201`):**
+   ```bash
+   sudo ufw delete 3
+   sudo ufw allow from 192.168.1.201 to any port 1883 proto tcp comment 'MQTT IoT Node Only'
+   sudo ufw status numbered | grep 1883
+   ```
+   *Hasil aktual:* Aturan lama `1883/tcp ALLOW IN 192.168.1.0/24` dihapus dan digantikan oleh `[ 4] 1883/tcp ALLOW IN 192.168.1.201 # MQTT IoT Node Only`.
+
+### 5.2 Eradication — Hardening Mosquitto (`.env`, `passwd`, `acl.conf`, `mosquitto.conf`)
+* Dibuat file `.env` berizin ketat `chmod 600 .env` berisi `API_TOKEN`, `MQTT_SENSOR_USER`, `MQTT_SENSOR_PASS`, `MQTT_API_USER`, dan `MQTT_API_PASS`.
+* File kredensial hash Mosquitto dibuat menggunakan kontainer `eclipse-mosquitto:2.0` dengan flag `--env-file .env`:
+  ```bash
+  docker run --rm --env-file .env \
+    -v /opt/iot-target-stack/mosquitto/config:/cfg \
+    eclipse-mosquitto:2.0 sh -c '
+      mosquitto_passwd -b -c /cfg/passwd "$MQTT_SENSOR_USER" "$MQTT_SENSOR_PASS" &&
+      mosquitto_passwd -b /cfg/passwd "$MQTT_API_USER" "$MQTT_API_PASS" &&
+      chown 1883:1883 /cfg/passwd &&
+      chmod 600 /cfg/passwd
+    '
+  ```
+* Diterapkan pemisahan hak akses topik pada `mosquitto/config/acl.conf` (`iot_sensor` hanya `topic write dreamsheep/telemetry`, `iot_api` hanya `topic read dreamsheep/telemetry`) dan `allow_anonymous false` pada `mosquitto/config/mosquitto.conf`.
+
+### 5.3 Eradication — Hardening API Express ESM (`app/index.js`) & `docker-compose.yml`
+* Diperbarui `app/index.js` menggunakan ES Module (`import`) dengan empat kontrol utama (terverifikasi via `grep`):
+  * Baris `11`: `app.disable("x-powered-by");` (menghapus banner Express).
+  * Baris `20` & `63`: `function isValidReading(obj)` (allowlist ketat hanya menerima field `device_id`, `timestamp`, `temperature`, `humidity`, `thi`, `ammonia` bertipe numerik/string valid; menolak payload asing atau JSON rusak).
+  * Baris `35` & `78`: `function requireAuth(req, res, next)` pada `app.get("/api/readings", requireAuth, ...)` memakai `Authorization: Bearer <token>` dengan perbandingan *constant-time* (`crypto.timingSafeEqual`).
+  * Subscriber MQTT menggunakan autentikasi `process.env.MQTT_API_USER` dan `process.env.MQTT_API_PASS`.
+* Pada `docker-compose.yml`: ditambahkan `env_file: [ .env ]` untuk service `iot-api` dan diubah mount volume `mosquitto` menjadi direktori penuh `./mosquitto/config:/mosquitto/config`.
+
+### 5.4 Eradication — Regenerasi Sertifikat SAN & Hardening Nginx
+* Sertifikat X.509 dibuat ulang dengan ekstensi SAN (`DNS:dreamsheep.local`, berlaku `Nov 29 16:14:29 2026 GMT` – `Nov 29 16:14:29 2027 GMT`):
+  ```bash
+  openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+    -keyout nginx/ssl/dreamsheep.key \
+    -out nginx/ssl/dreamsheep.crt \
+    -subj "/CN=dreamsheep.local" \
+    -addext "subjectAltName=DNS:dreamsheep.local"
+  ```
+* `nginx/default.conf` diperbarui dengan `server_tokens off;`, blok `default_server` pada port `80` dan `443 ssl` yang memutus koneksi Host tidak sah (`return 444;`), redirect `301` khusus `dreamsheep.local`, serta endpoint `/health` bersih dengan `default_type application/json;`.
+* Uji sintaks `docker exec iot-nginx nginx -t` menghasilkan `syntax is ok` dan `test is successful`.
+
+### 5.5 Recovery & Catatan Troubleshooting Teknis
+Saat transisi mitigasi, ditemukan dan diselesaikan dua kendala operasional nyata di lab:
+1. **Mosquitto Crash Loop (`Restarting (13)`) & `[MQTT ERROR] getaddrinfo EAI_AGAIN mosquitto`:**
+   * *Penyebab:* `docker-compose.yml` sempat masih me-mount file tunggal `./mosquitto/config/mosquitto.conf:...:ro` sehingga `passwd` tidak terbaca di dalam kontainer (`Unable to open pwfile "/mosquitto/config/passwd"`) dan `entrypoint` gagal menjalankan `chown`.
+   * *Solusi:* Mengubah mount menjadi direktori penuh `./mosquitto/config:/mosquitto/config`, menyetel `sudo chown -R 1883:1883 mosquitto/config mosquitto/data mosquitto/log`, lalu menjalankan `docker compose up -d --force-recreate mosquitto iot-api`.
+   * *Hasil Recovery:* Keempat kontainer berstatus `Up`, memori marker lama `RT-MQTT-001` terhapus bersih, dan `docker logs iot-telemetry-api` menampilkan `[SERVER] Dreamsheep Hardened API aktif di port 3000` serta `[MQTT] Terhubung terautentikasi ke Mosquitto`.
+2. **Sinkronisasi Publisher Sensor Sah (`iot-node` — `192.168.1.201`):**
+   * Diperbarui `/opt/iot-sensor/mqtt_publisher.py` agar menggunakan topik `dreamsheep/telemetry`, kredensial `iot_sensor`, dan skema field sesuai `isValidReading()`.
+   * Setelah `rc-service iot-sensor restart`, diverifikasi via `ps | grep mqtt_publisher` bahwa proses `/usr/bin/python3 /opt/iot-sensor/mqtt_publisher.py` (PID `4931`) berjalan stabil.
+   * *(Catatan Alpine Linux: BusyBox `ip` tidak mendukung `-br`, sehingga verifikasi identitas interface menggunakan `hostname && ip -o -4 addr show eth0`.)*
+
+---
+
+## 6. Tahap 5 — Verifikasi / Retest & Matriks Perbandingan Sebelum vs Sesudah
+
+Pengujian ulang dilakukan dari `cyber-workstation` (`192.168.1.100`) setelah seluruh patch Blue Team aktif (dengan variabel `$TOKEN` disiapkan di shell secara *off-screen*).
+
+### 6.1 Hasil Aktual Retest API & Nginx/TLS (`2026-11-29 17:18:37` – `17:19:13 GMT`)
+* **Perintah:**
+  ```bash
+  curl --noproxy '*' -ksS --max-time 5 -i "https://dreamsheep.local/api/readings"
+  curl --noproxy '*' -ksS --max-time 5 -D - -o /dev/null -H "Authorization: Bearer $TOKEN" "https://dreamsheep.local/api/readings"
+  curl --noproxy '*' -ksS --max-time 5 -H "Host: invalid.invalid" -D - https://192.168.1.5/health -o /dev/null
+  curl --noproxy '*' -ksS --max-time 5 -I "https://dreamsheep.local/health"
+  openssl s_client -connect 192.168.1.5:443 -servername dreamsheep.local -tls1_2 </dev/null 2>/dev/null \
+    | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+  ```
+* **Hasil Aktual (`PASS`):**
+  1. **API Tanpa Token (`17:18:37 GMT`):** `HTTP/1.1 401 Unauthorized`, `Server: nginx` (tanpa versi), **tidak ada** header `X-Powered-By`, body `{"error":"Unauthorized"}`.
+  2. **API Dengan `$TOKEN` Sah (`17:18:50 GMT`):** `HTTP/1.1 200 OK`, `Server: nginx`, `Content-Length: 16236` (membuktikan layanan tetap tersedia bagi klien sah dan data telemetri aktif masuk).
+  3. **Host Header Invalid:** Ditolak/diputus paksa oleh Nginx (`curl: (56) OpenSSL SSL_read: error:0A000126:SSL routines::unexpected eof while reading, errno 0` — efek `return 444;`).
+  4. **Banner `/health` (`17:19:13 GMT`):** `HTTP/1.1 200 OK`, `Server: nginx` (versi `1.31.9` tersembunyi), hanya satu header `Content-Type: application/json`, `Content-Length: 65`.
+  5. **Sertifikat TLS:** Menampilkan `X509v3 Subject Alternative Name: DNS:dreamsheep.local` (`notBefore=Nov 29 16:14:29 2026 GMT`, `notAfter=Nov 29 16:14:29 2027 GMT`).
+
+### 6.2 Retest Negatif MQTT & Verifikasi Pemulihan Telemetri (`RT-01` & `RT-02`)
+* **Status Implementasi & Recovery:** Mitigasi broker (`allow_anonymous false`, `passwd`, `acl.conf`), UFW khusus `192.168.1.201`, koneksi terautentikasi `iot-telemetry-api`, serta aliran data `iot-node` (`Content-Length: 16236` pada `/api/readings`) sudah aktif dan terverifikasi.
+* **Perintah Bukti Retest Negatif (untuk melengkapi Gambar 12):**
+  ```bash
+  date -u +%FT%TZ
+  printf '%s\n' '{"source":"red-team-retest","marker":"RT-MQTT-RETEST-002","temperature":21.5,"humidity":50,"thi":60,"ammonia":0}' \
+    | timeout 5 mosquitto_pub -d -h 192.168.1.5 -p 1883 -t 'dreamsheep/telemetry' -l -q 0
+  echo "MQTT_EXIT_CODE=$?"
+
+  curl --noproxy '*' -ksS --max-time 5 -H "Authorization: Bearer $TOKEN" "https://dreamsheep.local/api/readings" \
+    | grep -E 'RT-MQTT-001|RT-MQTT-RETEST-002' || echo "OK: Marker tidak ditemukan"
+
+  curl --noproxy '*' -ksS --max-time 5 -H "Authorization: Bearer $TOKEN" "https://dreamsheep.local/api/readings" \
+    | tail -c 400
+  ```
+* **Catatan Status Bukti:** `[Lampirkan output aktual MQTT_EXIT_CODE dan potongan JSON Alpine-IoT-Node-01 setelah tangkapan layar Gambar 12 diambil]`
+
+### 6.3 Matriks Ringkasan Sebelum vs Sesudah Mitigasi
+
+| ID | Aspek Uji | Sebelum Mitigasi (Tahap 1) | Sesudah Mitigasi (Tahap 5) | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **`RT-01`** | Publish MQTT Anonim (`1883/tcp`) | Berhasil menyuntikkan `RT-MQTT-001` ke `/api/readings` | `allow_anonymous false`, `passwd`, & `acl.conf` aktif; `iot-api` & `iot-node` terautentikasi | Mitigated *(Lengkapi bukti Gambar 12)* |
+| **`RT-02`** | Eksposur Firewall Port `1883/tcp` | UFW mengizinkan seluruh `192.168.1.0/24` | UFW dibatasi khusus `192.168.1.201` (`iot-node`) | Mitigated *(Lengkapi bukti Gambar 12)* |
+| **`RT-03`** | Akses `/api/readings` Tanpa Token | `200 OK` membocorkan seluruh data telemetri | `401 Unauthorized` tanpa token; `200 OK` (`16236` bytes) dengan Bearer Token sah | **PASS** |
+| **`RT-04`** | Validasi Skema JSON & Header Express | Menerima field `source`/`marker`; tampil `X-Powered-By: Express` | Validasi allowlist `isValidReading` aktif; header `X-Powered-By` hilang | **PASS** |
+| **`RT-09`** | Ekstensi SAN Sertifikat TLS | `No extensions in certificate` | `X509v3 Subject Alternative Name: DNS:dreamsheep.local` | **PASS** |
+| **`RT-10`** | `Host: invalid.invalid` & Banner Nginx | `200 OK`, `Server: nginx/1.31.9`, duplikasi `Content-Type` | Koneksi diputus (`return 444;`), `Server: nginx` tanpa versi, satu `Content-Type` | **PASS** |
+| **Baseline** | Isolasi SSH `22`, DB `5432`, & TLS 1.0/1.1 | `22` & `5432` filtered, `PermitRootLogin no`, Fail2Ban & `auditd` aktif, TLS 1.0/1.1 ditolak | Tetap terjaga & terverifikasi | **PASS** |
+
+---
+
+## 7. Lessons Learned & Rekomendasi Lanjutan
+
+1. **Penutupan Detection Gap NIDS untuk Protokol IoT:** Karena Sguil 0.9.0 tidak memiliki aturan bawaan untuk mendeteksi publikasi MQTT anonim, disarankan menambahkan *custom Snort/Suricata rule* untuk memantau trafik TCP `1883` dari sumber selain `192.168.1.201` serta meneruskan log `mosquitto.log` dan `iot-nginx` secara terpusat ke Elasticsearch/Kibana.
+2. **Isolasi Port Docker terhadap UFW (`DOCKER-USER`):** Docker secara default memanipulasi *chain* `iptables` sebelum `UFW INPUT`. Selain aturan UFW, sangat disarankan membatasi bind port di `docker-compose.yml` (`192.168.1.5:1883:1883`) dan memasang aturan pembatasan sumber pada chain `DOCKER-USER`.
+3. **Peningkatan Keamanan Transport & Manajemen Secret:** Untuk implementasi produksi di masa depan, trafik MQTT sebaiknya ditingkatkan ke **MQTTS (`8883/tcp` dengan TLS)**, autentikasi API memakai JWT berbatas waktu (*short-lived token*) dengan *rate limiting* di Nginx, serta rotasi berkala kredensial yang tersimpan di `.env`.
